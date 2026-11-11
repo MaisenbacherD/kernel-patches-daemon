@@ -29,6 +29,7 @@ from pathlib import Path
 from subprocess import PIPE
 from typing import Any, Dict, Final, Generator, IO, List, Optional, Sequence, Tuple
 
+import aiohttp
 import dateutil.parser
 import git
 from github import Auth, GithubException
@@ -39,7 +40,11 @@ from github.WorkflowJob import WorkflowJob
 
 from kernel_patches_daemon.config import EmailConfig
 from kernel_patches_daemon.github_connector import GithubConnector
-from kernel_patches_daemon.github_logs import GithubFailedJobLog, GithubLogExtractor
+from kernel_patches_daemon.github_logs import (
+    GithubFailedJobLog,
+    GithubLogExtractor,
+    LogFetchError,
+)
 from kernel_patches_daemon.patchwork import Patchwork, Series, Subject
 from kernel_patches_daemon.stats import HistogramMetricTimer
 from kernel_patches_daemon.status import (
@@ -358,6 +363,8 @@ async def send_email(
     if rc != 0:
         logger.error(f"failed to send email: {stdout.decode()} {stderr.decode()}")
         email_send_fail_counter.add(1)
+        return False
+    return True
 
 
 def _is_pr_flagged(pr: PullRequest) -> bool:
@@ -1239,23 +1246,38 @@ class BranchWorker(GithubConnector):
             # Either this is the first run we had for this patch version (no
             # label was there) or we switched states (pass <-> fail). Either
             # way, send an email notifying the submitter.
-            logger.info(f"{pr} is now {new_label}; adding label")
-            pr.add_to_labels(new_label)
-
+            #
+            # The label records that this result has been handled, so add it
+            # only after the email went out or was deliberately skipped. When
+            # the logs cannot be fetched or the email cannot be sent, leave
+            # the label off so that the next pass retries.
             logger.info(f"Sending email notification for {pr}")
-            failed_logs = await self.log_extractor.extract_failed_logs(jobs)
+            try:
+                failed_logs = await self.log_extractor.extract_failed_logs(jobs)
+            except (LogFetchError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+                logger.warning(
+                    f"Failed to get CI logs for {pr}, retrying on the next pass: {e!r}"
+                )
+                return
             logger.info(f"Called extract_failed_logs: {failed_logs}")
             inline_logs = self.log_extractor.generate_inline_email_text(failed_logs)
             if not inline_logs:
                 logger.info(f"None returned from log_extractor. Do not send e-mail.")
-                return
-            if status == Status.SUCCESS and not config.report_success:
-                return
-            subject = await get_ci_email_subject(series)
-            ctx = build_email_body_context(self.repo, pr, status, series, inline_logs)
-            body = furnish_ci_email_body(email, ctx)
-            await send_email(email, series, subject, body)
-            bump_email_status_counters(status)
+            elif status != Status.SUCCESS or email.report_success:
+                subject = await get_ci_email_subject(series)
+                ctx = build_email_body_context(
+                    self.repo, pr, status, series, inline_logs
+                )
+                body = furnish_ci_email_body(email, ctx)
+                if not await send_email(email, series, subject, body):
+                    logger.warning(
+                        f"Email for {pr} not sent, retrying on the next pass"
+                    )
+                    return
+                bump_email_status_counters(status)
+
+            logger.info(f"{pr} is now {new_label}; adding label")
+            pr.add_to_labels(new_label)
 
     def expire_branches(self) -> None:
         for branch in self.branches:

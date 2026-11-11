@@ -233,6 +233,11 @@ class BpfGithubLogExtractor(GithubLogExtractor):
 
         return text
 
+
+class LogFetchError(Exception):
+    """A job log could not be downloaded, so its content is unknown."""
+
+
 class LinuxBlockGithubLogExtractor(GithubLogExtractor):
     JOB_LOG_BLKTESTS_COMPLETED: Final[str] = "KPD: blktests completed"
     JOB_LOG_FAILURES_START: Final[str] = "KPD: Failures:"
@@ -250,16 +255,15 @@ class LinuxBlockGithubLogExtractor(GithubLogExtractor):
         if status != Status.FAILURE:
             return None
 
-        log = ""
         url = job.logs_url()
 
         session = await self._get_session()
         async with session.get(url) as resp:
             logger.info(f"Getting logs for {job.name} at {url}")
-            if resp.ok:
-                log = await resp.text()
-            else:
+            if not resp.ok:
                 logger.warning(f"Failed to GET logs for {job.name}: HTTP {resp.status}")
+                raise LogFetchError(f"HTTP {resp.status} for {job.name} logs")
+            log = await resp.text()
 
         return GithubFailedJobLog(
             suite="None",

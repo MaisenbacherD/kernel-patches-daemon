@@ -8,6 +8,7 @@
 
 import asyncio
 import copy
+import dataclasses
 import email
 import email.parser
 import email.policy
@@ -27,7 +28,18 @@ from email.mime.text import MIMEText
 from enum import Enum
 from pathlib import Path
 from subprocess import PIPE
-from typing import Any, Dict, Final, Generator, IO, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Dict,
+    Final,
+    Generator,
+    IO,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import aiohttp
 import dateutil.parser
@@ -46,6 +58,24 @@ from kernel_patches_daemon.github_logs import (
     LogFetchError,
 )
 from kernel_patches_daemon.patchwork import Patchwork, Series, Subject
+from kernel_patches_daemon.report_review import (
+    as_utc,
+    Decision,
+    Draft,
+    DraftState,
+    find_draft,
+    format_draft,
+    KIND_MERGE_CONFLICT,
+    KIND_TEST_FAILURE,
+    report_key,
+    REVIEW_APPROVE_LABEL,
+    REVIEW_LABEL_COLORS,
+    REVIEW_LABELS,
+    REVIEW_PENDING_LABEL,
+    REVIEW_REJECT_LABEL,
+    review_decision,
+    set_draft_state,
+)
 from kernel_patches_daemon.stats import HistogramMetricTimer
 from kernel_patches_daemon.status import (
     gh_conclusion_to_status,
@@ -93,6 +123,11 @@ CI_VMTEST_NAME = "VM_Test"
 
 CI_DESCRIPTION = "vmtest"
 MERGE_CONFLICT_LABEL = "merge-conflict"
+# Report kind of each CI result that can be held for review
+REPORT_KINDS: Final[Dict[Status, str]] = {
+    Status.FAILURE: KIND_TEST_FAILURE,
+    Status.CONFLICT: KIND_MERGE_CONFLICT,
+}
 UPSTREAM_REMOTE_NAME = "upstream"
 
 UPSTREAM_SYNC_PERIOD = timedelta(days=7)
@@ -271,6 +306,20 @@ def email_in_submitter_allowlist(email: str, allowlist: Sequence[re.Pattern]) ->
     return any(regex.fullmatch(email) for regex in allowlist)
 
 
+def email_recipients(
+    config: EmailConfig, series: Series
+) -> Tuple[List[str], List[str]]:
+    """Return the (to, cc) lists of a CI email for the given series."""
+    to_list = copy.copy(config.smtp_to)
+    cc_list = copy.copy(config.smtp_cc)
+
+    if config.ignore_allowlist or email_in_submitter_allowlist(
+        series.submitter_email, config.submitter_allowlist
+    ):
+        to_list += [series.submitter_email]
+    return to_list, cc_list
+
+
 def build_email(
     config: EmailConfig,
     series: Series,
@@ -309,13 +358,7 @@ def build_email(
     if config.smtp_user:
         args += [ "--user", f"{config.smtp_user}:{config.smtp_pass}", ]
 
-    to_list = copy.copy(config.smtp_to)
-    cc_list = copy.copy(config.smtp_cc)
-
-    if config.ignore_allowlist or email_in_submitter_allowlist(
-        series.submitter_email, config.submitter_allowlist
-    ):
-        to_list += [series.submitter_email]
+    to_list, cc_list = email_recipients(config, series)
 
     for to in to_list + cc_list:
         args += ["--mail-rcpt", to]
@@ -572,6 +615,8 @@ class BranchWorker(GithubConnector):
         self.upstream_sha = None
         self.last_sync = None
 
+        if email is not None and email.review_required:
+            labels_cfg = {**REVIEW_LABEL_COLORS, **labels_cfg}
         create_color_labels(labels_cfg, self.repo)
         # member variables
         self.branches = {}
@@ -759,6 +804,7 @@ class BranchWorker(GithubConnector):
         self.repo_local.git.push("--force", "origin", refspec)
 
     def _close_pr(self, pr: PullRequest) -> None:
+        self.supersede_report_draft(pr, "superseded, the PR was closed")
         pr.edit(state="closed")
 
     async def _guess_pr(
@@ -1242,42 +1288,257 @@ class BranchWorker(GithubConnector):
             )
             pr.remove_from_labels(not_label)
 
-        if new_label not in labels:
-            # Either this is the first run we had for this patch version (no
-            # label was there) or we switched states (pass <-> fail). Either
-            # way, send an email notifying the submitter.
-            #
-            # The label records that this result has been handled, so add it
-            # only after the email went out or was deliberately skipped. When
-            # the logs cannot be fetched or the email cannot be sent, leave
-            # the label off so that the next pass retries.
-            logger.info(f"Sending email notification for {pr}")
-            try:
-                failed_logs = await self.log_extractor.extract_failed_logs(jobs)
-            except (LogFetchError, aiohttp.ClientError, asyncio.TimeoutError) as e:
-                logger.warning(
-                    f"Failed to get CI logs for {pr}, retrying on the next pass: {e!r}"
-                )
+        labels.discard(not_label)
+
+        kind = REPORT_KINDS.get(status)
+        reviewed = email.review_required and kind in email.review_kinds
+        if not reviewed and REVIEW_PENDING_LABEL in labels:
+            self.supersede_report_draft(
+                pr, f"superseded, the result is now {new_label}", labels
+            )
+
+        if new_label in labels:
+            return
+
+        # Either this is the first run we had for this patch version (no
+        # label was there) or we switched states (pass <-> fail). Either
+        # way, send an email notifying the submitter.
+        #
+        # The label records that this result has been handled, so add it
+        # only after the email went out or was deliberately skipped. When
+        # the logs cannot be fetched or the email cannot be sent, leave
+        # the label off so that the next pass retries.
+        if reviewed:
+            await self._review_report(status, series, pr, jobs, kind, new_label, labels)
+            return
+
+        logger.info(f"Sending email notification for {pr}")
+        inline_logs = await self._inline_report(status, pr, jobs)
+        if inline_logs is None:
+            return
+        if inline_logs:
+            subject, body = await self._render_report(status, series, pr, inline_logs)
+            if not await send_email(email, series, subject, body):
+                logger.warning(f"Email for {pr} not sent, retrying on the next pass")
                 return
-            logger.info(f"Called extract_failed_logs: {failed_logs}")
-            inline_logs = self.log_extractor.generate_inline_email_text(failed_logs)
-            if not inline_logs:
-                logger.info(f"None returned from log_extractor. Do not send e-mail.")
-            elif status != Status.SUCCESS or email.report_success:
-                subject = await get_ci_email_subject(series)
-                ctx = build_email_body_context(
-                    self.repo, pr, status, series, inline_logs
-                )
-                body = furnish_ci_email_body(email, ctx)
-                if not await send_email(email, series, subject, body):
-                    logger.warning(
-                        f"Email for {pr} not sent, retrying on the next pass"
+            bump_email_status_counters(status)
+
+        self._finish_report(pr, new_label, labels)
+
+    async def _inline_report(
+        self, status: Status, pr: PullRequest, jobs: List[WorkflowJob]
+    ) -> Optional[str]:
+        """Return the report text to mail for a result, "" if there is none,
+        or None if the job logs could not be fetched and a later pass should
+        retry."""
+        email = none_throws(self.email)
+        if status == Status.SUCCESS and not email.report_success:
+            return ""
+        if status == Status.CONFLICT:
+            if not email.report_merge_conflict:
+                return ""
+            return f"The series does not apply to {self.repo_branch}.\n"
+        try:
+            failed_logs = await self.log_extractor.extract_failed_logs(jobs)
+        except (LogFetchError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            logger.warning(
+                f"Failed to get CI logs for {pr}, retrying on the next pass: {e!r}"
+            )
+            return None
+        logger.info(f"Called extract_failed_logs: {failed_logs}")
+        inline_logs = self.log_extractor.generate_inline_email_text(failed_logs)
+        if not inline_logs:
+            logger.info(f"None returned from log_extractor. Do not send e-mail.")
+        return inline_logs or ""
+
+    async def _render_report(
+        self, status: Status, series: Series, pr: PullRequest, inline_logs: str
+    ) -> Tuple[str, str]:
+        subject = await get_ci_email_subject(series)
+        ctx = build_email_body_context(self.repo, pr, status, series, inline_logs)
+        return subject, furnish_ci_email_body(none_throws(self.email), ctx)
+
+    @staticmethod
+    def _remove_label(pr: PullRequest, labels: Set[str], label: str) -> None:
+        if label in labels:
+            pr.remove_from_labels(label)
+            labels.discard(label)
+
+    def _finish_report(self, pr: PullRequest, new_label: str, labels: Set[str]) -> None:
+        """Mark the result as handled and drop any review labels."""
+        logger.info(f"{pr} is now {new_label}; adding label")
+        pr.add_to_labels(new_label)
+        labels.add(new_label)
+        for label in REVIEW_LABELS:
+            self._remove_label(pr, labels, label)
+
+    async def _review_report(
+        self,
+        status: Status,
+        series: Series,
+        pr: PullRequest,
+        jobs: List[WorkflowJob],
+        kind: str,
+        new_label: str,
+        labels: Set[str],
+    ) -> None:
+        """Hold a report as a draft on the PR until a reviewer decides on it."""
+        key = report_key(pr.head.sha, jobs)
+        try:
+            draft = find_draft(pr, self.user_login)
+            if draft is not None and (draft.key, draft.kind) == (key, kind):
+                if draft.state == DraftState.PENDING:
+                    await self._decide_draft(
+                        draft, status, series, pr, jobs, new_label, labels
                     )
                     return
-                bump_email_status_counters(status)
+                if draft.state != DraftState.SUPERSEDED:
+                    # Sent, rejected or expired, but kpd stopped before it
+                    # could add the label.
+                    self._finish_report(pr, new_label, labels)
+                    return
+            if draft is not None and draft.state == DraftState.PENDING:
+                set_draft_state(
+                    draft, DraftState.SUPERSEDED, "superseded by a newer result"
+                )
+            await self._post_draft(
+                status, series, pr, jobs, kind, key, new_label, labels
+            )
+        except GithubException as e:
+            logger.warning(
+                f"Report review for {pr} failed, retrying on the next pass: {e}"
+            )
 
-            logger.info(f"{pr} is now {new_label}; adding label")
-            pr.add_to_labels(new_label)
+    async def _post_draft(
+        self,
+        status: Status,
+        series: Series,
+        pr: PullRequest,
+        jobs: List[WorkflowJob],
+        kind: str,
+        key: str,
+        new_label: str,
+        labels: Set[str],
+    ) -> None:
+        email = none_throws(self.email)
+        inline_logs = await self._inline_report(status, pr, jobs)
+        if inline_logs is None:
+            return
+        if not inline_logs:
+            self._finish_report(pr, new_label, labels)
+            return
+
+        subject, body = await self._render_report(status, series, pr, inline_logs)
+        to_list, cc_list = email_recipients(email, series)
+        expires = datetime.now(timezone.utc) + timedelta(days=email.review_timeout_days)
+        self._add_pull_request_comment(
+            pr,
+            format_draft(
+                kind, key, to_list, cc_list, subject, body, email.reviewers, expires
+            ),
+        )
+        self._remove_label(pr, labels, REVIEW_APPROVE_LABEL)
+        self._remove_label(pr, labels, REVIEW_REJECT_LABEL)
+        if REVIEW_PENDING_LABEL not in labels:
+            pr.add_to_labels(REVIEW_PENDING_LABEL)
+            labels.add(REVIEW_PENDING_LABEL)
+        logger.info(f"Posted a {kind} report draft on {pr}, waiting for review")
+        await self._notify_reviewers(series, pr, kind, subject)
+
+    async def _decide_draft(
+        self,
+        draft: Draft,
+        status: Status,
+        series: Series,
+        pr: PullRequest,
+        jobs: List[WorkflowJob],
+        new_label: str,
+        labels: Set[str],
+    ) -> None:
+        email = none_throws(self.email)
+        decision, reviewer, ignored = review_decision(
+            pr, labels, email.reviewers, draft.comment.created_at
+        )
+        for label, login in ignored:
+            logger.warning(f"Ignoring {label} on {pr} from {login}, not a reviewer")
+            self._remove_label(pr, labels, label)
+            self._add_pull_request_comment(
+                pr,
+                f"Ignored the `{label}` label from `{login}`. Only "
+                + ", ".join(f"`{name}`" for name in email.reviewers)
+                + " can review this report, after its draft was posted.",
+            )
+
+        if decision == Decision.REJECT:
+            set_draft_state(
+                draft, DraftState.REJECTED, f"rejected by `{reviewer}`, not sent"
+            )
+            logger.info(f"Report for {pr} rejected by {reviewer}")
+            self._finish_report(pr, new_label, labels)
+        elif decision == Decision.APPROVE:
+            logger.info(f"Report for {pr} approved by {reviewer}, sending")
+            inline_logs = await self._inline_report(status, pr, jobs)
+            if inline_logs is None:
+                return
+            if not inline_logs:
+                logger.warning(f"Approved report for {pr} is empty now; not sending")
+                return
+            subject, body = await self._render_report(status, series, pr, inline_logs)
+            if not await send_email(email, series, subject, body):
+                logger.warning(f"Email for {pr} not sent, retrying on the next pass")
+                return
+            set_draft_state(
+                draft, DraftState.SENT, f"approved by `{reviewer}` and sent"
+            )
+            bump_email_status_counters(status)
+            self._finish_report(pr, new_label, labels)
+        elif datetime.now(timezone.utc) >= as_utc(draft.comment.created_at) + timedelta(
+            days=email.review_timeout_days
+        ):
+            set_draft_state(
+                draft, DraftState.EXPIRED, "expired unsent, not reviewed in time"
+            )
+            logger.info(f"Report draft for {pr} expired without review")
+            self._finish_report(pr, new_label, labels)
+
+    async def _notify_reviewers(
+        self, series: Series, pr: PullRequest, kind: str, subject: str
+    ) -> None:
+        email = none_throws(self.email)
+        if not email.review_notify:
+            return
+        notify = dataclasses.replace(
+            email,
+            smtp_to=list(email.review_notify),
+            smtp_cc=[],
+            submitter_allowlist=[],
+            ignore_allowlist=False,
+        )
+        body = f"A {kind} report is waiting for review:\n\n{pr.html_url}\n\n{subject}\n"
+        if not await send_email(notify, series, f"[kpd review] {subject}", body):
+            logger.warning(f"Failed to notify reviewers about the draft on {pr}")
+
+    def supersede_report_draft(
+        self, pr: PullRequest, status_text: str, labels: Optional[Set[str]] = None
+    ) -> None:
+        """Close the pending report draft of a PR whose result moved on.
+
+        `labels` is the caller's view of the PR labels, kept up to date here.
+        """
+        if self.email is None or not self.email.review_required:
+            return
+        if labels is None:
+            labels = {label.name for label in pr.labels}
+        if REVIEW_PENDING_LABEL not in labels:
+            return
+        try:
+            draft = find_draft(pr, self.user_login)
+            if draft is not None and draft.state == DraftState.PENDING:
+                set_draft_state(draft, DraftState.SUPERSEDED, status_text)
+            for label in REVIEW_LABELS:
+                self._remove_label(pr, labels, label)
+        except GithubException as e:
+            logger.warning(f"Failed to supersede the report draft on {pr}: {e}")
 
     def expire_branches(self) -> None:
         for branch in self.branches:

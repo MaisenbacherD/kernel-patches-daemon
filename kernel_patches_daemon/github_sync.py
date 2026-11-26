@@ -185,15 +185,18 @@ class GithubSync(Stats):
         """
 
         prs_to_close = [
-            existing_pr
+            (worker, existing_pr)
             for worker in workers
             for existing_pr in worker.prs.values()
             if has_same_base_different_remote(pr.head.ref, existing_pr.head.ref)
         ]
         # Remove matching PRs from other workers
-        for pr_to_close in prs_to_close:
+        for worker, pr_to_close in prs_to_close:
             logging.info(
                 f"Closing existing pull request {pr_to_close}, replaced with {pr}"
+            )
+            worker.supersede_report_draft(
+                pr_to_close, f"superseded, the PR was replaced by #{pr.number}"
             )
             pr_to_close.edit(state="close")
 

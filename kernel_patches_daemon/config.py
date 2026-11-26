@@ -11,11 +11,14 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 
 
 logger = logging.getLogger(__name__)
+
+# Report kinds that can be held for review, see EmailConfig.review_kinds.
+REVIEW_KINDS = ("test-failure", "merge-conflict")
 
 
 class UnsupportedConfigVersion(ValueError):
@@ -130,6 +133,17 @@ class EmailConfig:
     template_failure: str
     # If send out e-mail on success
     report_success: bool
+    # If send out e-mail when a series does not apply to any branch
+    report_merge_conflict: bool = False
+    # Hold reports of the kinds in `review_kinds` as drafts on the PR until one
+    # of `reviewers` (GitHub logins) approves or rejects them with a label.
+    # Drafts nobody reviews within `review_timeout_days` expire unsent.
+    review_required: bool = False
+    reviewers: List[str] = field(default_factory=list)
+    review_kinds: List[str] = field(default_factory=lambda: list(REVIEW_KINDS))
+    review_timeout_days: int = 7
+    # Addresses told about each new draft, in addition to the PR comment
+    review_notify: List[str] = field(default_factory=list)
 
     @classmethod
     def read_templates(cls, json: Dict) -> Dict:
@@ -148,6 +162,13 @@ class EmailConfig:
     @classmethod
     def from_json(cls, json: Dict) -> "EmailConfig":
         templates = cls.read_templates(json)
+        review_required = json.get("review_required", False)
+        reviewers = json.get("reviewers", [])
+        review_kinds = json.get("review_kinds", list(REVIEW_KINDS))
+        if review_required and not reviewers:
+            raise InvalidConfig("email.review_required needs email.reviewers")
+        if unknown := set(review_kinds) - set(REVIEW_KINDS):
+            raise InvalidConfig(f"Unknown email.review_kinds: {sorted(unknown)}")
         return cls(
             smtp_host=json["host"],
             smtp_port=json.get("port", 465),
@@ -166,7 +187,13 @@ class EmailConfig:
             template_merge_conflict=templates["template_merge_conflict"],
             template_success=templates["template_success"],
             template_failure=templates["template_failure"],
-            report_success=json.get("report_success", False)
+            report_success=json.get("report_success", False),
+            report_merge_conflict=json.get("report_merge_conflict", False),
+            review_required=review_required,
+            reviewers=reviewers,
+            review_kinds=review_kinds,
+            review_timeout_days=json.get("review_timeout_days", 7),
+            review_notify=json.get("review_notify", []),
         )
 
 

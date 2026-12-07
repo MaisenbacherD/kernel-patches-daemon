@@ -657,6 +657,15 @@ class BranchWorker(GithubConnector):
 
         if title in self.prs:
             pr = self.prs[title]
+        else:
+            # self.prs only holds PRs opened by our own GitHub user. An open
+            # PR for the branch from another user, e.g. one opened under a
+            # GitHub App that was since replaced, still blocks creating a new
+            # one, so reuse it.
+            open_prs = self.all_prs.get(branch, {}).get(base_branch, [])
+            if open_prs:
+                pr = open_prs[0]
+                logger.info(f"Reusing {pr} for {branch}, opened by another user")
 
         if pr:
             if pr.state == "closed":

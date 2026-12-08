@@ -596,6 +596,10 @@ class Patchwork:
             # Here all a sudden, path is changed from a "relative path" to the full URL. Luckily, urljoin, which we use
             # in `__get` deal with this and compute the right URL.
             path = str(response.links["next"]["url"])
+            # The next URL already carries the query. Passing params again
+            # would append them once more on every page, until Patchwork
+            # rejects the URL with a 502.
+            params = {}
         return items
 
     async def __post(self, path: AnyStr, data: Dict) -> aiohttp.ClientResponse:

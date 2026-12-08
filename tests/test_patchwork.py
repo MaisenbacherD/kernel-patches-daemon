@@ -128,6 +128,33 @@ class TestPatchwork(PatchworkTestCase):
                 get_calls=3,
             ),
             TestCase(
+                name="Multiple pages with filters carried by the next links",
+                pages=[
+                    Response(
+                        url=url + "?k1=v1&k2=v2&k2=v2.2",
+                        body=b'["a"]',
+                        headers={
+                            "Link": '<https://127.0.0.1/api/1.1/projects/?k1=v1&k2=v2&k2=v2.2&page=2>; rel="next"'
+                        },
+                    ),
+                    Response(
+                        url=url + "?k1=v1&k2=v2&k2=v2.2&page=2",
+                        body=b'["b"]',
+                        headers={
+                            "Link": '<https://127.0.0.1/api/1.1/projects/?k1=v1&k2=v2&k2=v2.2&page=3>; rel="next"'
+                        },
+                    ),
+                    Response(
+                        url=url + "?k1=v1&k2=v2&k2=v2.2&page=3",
+                        body=b'["c"]',
+                        headers={},
+                    ),
+                ],
+                expected=["a", "b", "c"],
+                get_calls=3,
+                filters=MultiDict([("k1", "v1"), ("k2", "v2"), ("k2", "v2.2")]),
+            ),
+            TestCase(
                 name="single page with single filters",
                 pages=[
                     Response(

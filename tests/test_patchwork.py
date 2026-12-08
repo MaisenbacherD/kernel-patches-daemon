@@ -13,6 +13,7 @@ import unittest
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Union
 
+import aiohttp
 from aioresponses import aioresponses
 
 from freezegun import freeze_time
@@ -73,6 +74,19 @@ class TestPatchwork(PatchworkTestCase):
 
         json_resp = await resp.json()
         self.assertEqual(json_resp["key1"], "value1")
+
+    @aioresponses()
+    async def test_get_objects_recursive_error_raises(self, m: aioresponses) -> None:
+        """
+        An error response is reported as such, not parsed as a list of objects.
+        """
+        m.get(
+            "https://127.0.0.1/api/1.1/series/?q=foo",
+            status=400,
+            body=b'{"detail": "Searches must be limited with one of these parameters: project"}',
+        )
+        with self.assertRaises(aiohttp.ClientResponseError):
+            await self._pw.get_series(params={"q": "foo"})
 
     async def test_get_objects_recursive(self) -> None:
         url = "https://127.0.0.1/api/1.1/projects/"

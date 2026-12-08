@@ -311,7 +311,13 @@ class Subject:
         where first element is first known version of same subject
         and last is the most recent
         """
-        series_list = await self.pw_client.get_series(params={"q": self.subject})
+        # Patchwork rejects a series search that is not limited to a project.
+        series_list = []
+        for project in self.pw_client.search_projects() or [None]:
+            params = {"q": self.subject}
+            if project is not None:
+                params["project"] = project
+            series_list += await self.pw_client.get_series(params=params)
 
         logging.debug(
             f"All series for '{self.subject}' subject: {json_pprint([s.to_json() for s in series_list])}"
@@ -557,6 +563,12 @@ class Patchwork:
             )
         return self.http_session
 
+    def search_projects(self) -> List[Any]:
+        """Return the projects named in the search patterns, without duplicates."""
+        return list(
+            dict.fromkeys(p["project"] for p in self.search_patterns if "project" in p)
+        )
+
     def format_since(self, pw_lookback: int) -> str:
         today = datetime.datetime.utcnow().date()
         lookback = today - datetime.timedelta(days=pw_lookback)
@@ -587,6 +599,8 @@ class Patchwork:
             params = {}
         while True:
             response = await self.__get(path, params=params)
+            # An error body is a JSON object, not a list of objects.
+            response.raise_for_status()
             items += await response.json()
 
             if "next" not in response.links:

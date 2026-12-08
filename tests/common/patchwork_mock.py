@@ -83,7 +83,7 @@ FOO_SERIES_LAST = 10
 
 DEFAULT_FREEZE_DATE = "2010-07-23T00:00:00"
 DEFAULT_TEST_RESPONSES: Dict[str, Any] = {
-    "https://127.0.0.1/api/1.1/series/?q=foo": [
+    f"https://127.0.0.1/api/1.1/series/?q=foo&project={PROJECT}": [
         # Does not match the subject name
         {
             "id": 1,
@@ -170,7 +170,7 @@ DEFAULT_TEST_RESPONSES: Dict[str, Any] = {
         },
     ],
     # Multiple relevant series to test our guess_pr logic.
-    "https://127.0.0.1/api/1.1/series/?q=barv2": [
+    f"https://127.0.0.1/api/1.1/series/?q=barv2&project={PROJECT}": [
         # Matches and has relevant diff.
         {
             "id": 6,
@@ -197,7 +197,7 @@ DEFAULT_TEST_RESPONSES: Dict[str, Any] = {
         },
     ],
     # Single relevant series to test our guess_pr logic.
-    "https://127.0.0.1/api/1.1/series/?q=code": [
+    f"https://127.0.0.1/api/1.1/series/?q=code&project={PROJECT}": [
         # Matches, has one relevant diffs, and is the most recent series.
         {
             "id": 9,

@@ -929,10 +929,11 @@ class BranchWorker(GithubConnector):
                     self._add_pull_request_comment(pr, message)
                     pr_updated.add(1)
 
-            # Make sure that we preserve any CI status labels.
+            # Make sure that we preserve any CI status labels, and the report
+            # review labels that a pending draft and its reviewers rely on.
             status_labels = {
                 suffix.to_label(series.version) for suffix in StatusLabelSuffixes
-            }
+            } | set(REVIEW_LABELS)
             labels = {label.name for label in pr.labels if label.name in status_labels}
             pr.set_labels(*pr_labels | labels)
 

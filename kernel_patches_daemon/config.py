@@ -219,6 +219,29 @@ class PatchworksConfig:
 
 
 @dataclass
+class DaemonConfig:
+    # How many passes in a row may fail before the daemon gives up
+    max_concurrent_restarts: int = 1
+    # Seconds to wait after a successful pass
+    loop_delay: int = 60
+    # Seconds to wait after a failed pass; defaults to loop_delay
+    restart_delay: int = 60
+
+    @classmethod
+    def from_json(cls, json: Dict) -> "DaemonConfig":
+        loop_delay = json.get("loop_delay", 60)
+        values = {
+            "max_concurrent_restarts": json.get("max_concurrent_restarts", 1),
+            "loop_delay": loop_delay,
+            "restart_delay": json.get("restart_delay", loop_delay),
+        }
+        for key, value in values.items():
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise InvalidConfig(f"daemon.{key} must be a non-negative integer")
+        return cls(**values)
+
+
+@dataclass
 class KPDConfig:
     version: int
     patchwork: PatchworksConfig
@@ -230,6 +253,7 @@ class KPDConfig:
     # Name of the GithubLogExtractor to parse CI job logs with, see
     # GITHUB_LOG_EXTRACTORS. Unset means guess from the patchwork project.
     log_extractor: Optional[str] = None
+    daemon: DaemonConfig = field(default_factory=DaemonConfig)
 
     @classmethod
     def from_json(cls, json: Dict) -> "KPDConfig":
@@ -264,6 +288,7 @@ class KPDConfig:
             base_directory=json["base_directory"],
             certificate_path=json.get("certificate_path", None),
             log_extractor=json.get("log_extractor", None),
+            daemon=DaemonConfig.from_json(json.get("daemon", {})),
         )
 
     @classmethod

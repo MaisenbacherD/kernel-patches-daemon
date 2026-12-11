@@ -36,6 +36,7 @@ class KernelPatchesWorker:
         metrics_logger: Optional[Callable] = None,
         loop_delay: int = DEFAULT_LOOP_DELAY,
         max_concurrent_restarts: int = DEFAULT_MAX_CONCURRENT_RESTARTS,
+        restart_delay: Optional[int] = None,
     ) -> None:
         self.project: str = kpd_config.patchwork.project
         self.github_sync_worker = GithubSync(
@@ -43,6 +44,9 @@ class KernelPatchesWorker:
         )
         self.max_concurrent_restarts: Final[int] = max_concurrent_restarts
         self.loop_delay: Final[int] = loop_delay
+        self.restart_delay: Final[int] = (
+            loop_delay if restart_delay is None else restart_delay
+        )
         self.metrics_logger = metrics_logger
 
     async def run_once(self) -> None:
@@ -54,6 +58,7 @@ class KernelPatchesWorker:
     async def run(self) -> None:
         concurrent_restarts = 0
         while True:
+            delay = self.loop_delay
             try:
                 await self.run_once()
                 concurrent_restarts = 0
@@ -62,14 +67,21 @@ class KernelPatchesWorker:
                 fail_counter.add(1)
                 concurrent_restarts += 1
                 if self.max_concurrent_restarts < concurrent_restarts:
+                    # The caller collects this exception without logging it,
+                    # so record why the daemon stops.
+                    logger.exception(
+                        f"Kernel Patches Daemon crashed {concurrent_restarts} "
+                        "times in a row, giving up"
+                    )
                     raise e
 
                 logger.exception(
                     "Kernel Patches Daemon crashed, restarting... "
                     f"remaining attempts: [{concurrent_restarts}/{self.max_concurrent_restarts}]"
                 )
-            logger.info(f"Waiting for {self.loop_delay} seconds before next run...")
-            await asyncio.sleep(self.loop_delay)
+                delay = self.restart_delay
+            logger.info(f"Waiting for {delay} seconds before next run...")
+            await asyncio.sleep(delay)
 
 
 class KernelPatchesDaemon:
@@ -78,7 +90,6 @@ class KernelPatchesDaemon:
         kpd_config: KPDConfig,
         labels_cfg: Dict[str, str],
         metrics_logger: Optional[Callable] = None,
-        max_concurrent_restarts: int = 1,
     ) -> None:
         self._stopping_lock = threading.Lock()
         self._task: Optional[asyncio.Task] = None
@@ -86,7 +97,9 @@ class KernelPatchesDaemon:
             kpd_config=kpd_config,
             labels_cfg=labels_cfg,
             metrics_logger=metrics_logger,
-            max_concurrent_restarts=max_concurrent_restarts,
+            loop_delay=kpd_config.daemon.loop_delay,
+            max_concurrent_restarts=kpd_config.daemon.max_concurrent_restarts,
+            restart_delay=kpd_config.daemon.restart_delay,
         )
 
     def stop(self) -> None:
